@@ -1,0 +1,244 @@
+#!/bin/sh
+# gitleaks-pre-commit
+#
+# Git pre-commit hook: scans staged changes for secrets with gitleaks and
+# rejects the commit when a secret is found.
+#
+#   git config gitleaks.enable true     enable the check (installer does this)
+#   git config gitleaks.enable false    disable it
+#   pre-commit --install-gitleaks       only download gitleaks, print its path
+#
+# gitleaks is downloaded on first use for the current OS / CPU into
+# ${XDG_DATA_HOME:-~/.local/share}/gitleaks-pre-commit/<version>/<os>_<arch>/
+
+set -u
+
+GITLEAKS_VERSION=8.30.1
+LEAKS_EXIT_CODE=3
+RELEASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+
+MODE=hook
+TMP_DIR=
+
+say() {
+	printf 'gitleaks-pre-commit: %s\n' "$*" >&2
+}
+
+# Fail closed: a check that cannot run must not let the commit through.
+fail() {
+	say "error: $*"
+	if [ "$MODE" = hook ]; then
+		say "commit rejected. Fix the problem above and retry, or:"
+		say "  disable the check:  git config gitleaks.enable false"
+		say "  bypass it once:     git commit --no-verify"
+	fi
+	exit 1
+}
+
+cleanup() {
+	if [ -n "$TMP_DIR" ]; then
+		rm -rf "$TMP_DIR"
+	fi
+}
+
+trap cleanup EXIT
+# busybox ash does not run the EXIT trap on signals.
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+detect_platform() {
+	uname_s=$(uname -s)
+	uname_m=$(uname -m)
+
+	case $uname_s in
+	Linux) OS=linux ;;
+	Darwin) OS=darwin ;;
+	MINGW* | MSYS*) OS=windows ;;
+	*) fail "unsupported operating system: $uname_s" ;;
+	esac
+
+	case $uname_m in
+	x86_64 | amd64) ARCH=x64 ;;
+	aarch64 | arm64) ARCH=arm64 ;;
+	armv7*) ARCH=armv7 ;;
+	armv6*) ARCH=armv6 ;;
+	i?86) ARCH=x32 ;;
+	*) fail "unsupported CPU architecture: $uname_m" ;;
+	esac
+
+	# Git for Windows is an x86_64 build, so on ARM64 hosts `uname -m` says
+	# x86_64; the real CPU shows only in `uname -s` or the Windows env.
+	if [ "$OS" = windows ]; then
+		case "$uname_s:${PROCESSOR_ARCHITECTURE:-}:${PROCESSOR_ARCHITEW6432:-}" in
+		*-ARM64:* | *:ARM64:* | *:ARM64) ARCH=arm64 ;;
+		esac
+	fi
+
+	case "${OS}_${ARCH}" in
+	linux_x64 | linux_arm64 | linux_armv6 | linux_armv7 | linux_x32) EXT=tar.gz ;;
+	darwin_x64 | darwin_arm64) EXT=tar.gz ;;
+	windows_x64 | windows_arm64 | windows_x32) EXT=zip ;;
+	*) fail "no gitleaks build for ${OS}/${ARCH}" ;;
+	esac
+
+	ASSET="gitleaks_${GITLEAKS_VERSION}_${OS}_${ARCH}.${EXT}"
+	BIN_NAME=gitleaks
+	if [ "$OS" = windows ]; then
+		BIN_NAME=gitleaks.exe
+	fi
+	if [ -z "${XDG_DATA_HOME:-}" ] && [ -z "${HOME:-}" ]; then
+		fail "neither HOME nor XDG_DATA_HOME is set, nowhere to install gitleaks"
+	fi
+	BIN_DIR="${XDG_DATA_HOME:-${HOME:-}/.local/share}/gitleaks-pre-commit/${GITLEAKS_VERSION}/${OS}_${ARCH}"
+	BIN="$BIN_DIR/$BIN_NAME"
+}
+
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 10 --max-time 300 --retry 2 -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T 30 -O "$2" "$1"
+	else
+		fail "neither curl nor wget found, cannot download gitleaks"
+	fi
+}
+
+file_sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sum=$(sha256sum "$1") || return 1
+	else
+		sum=$(shasum -a 256 "$1") || return 1
+	fi
+	printf '%s\n' "${sum%% *}"
+}
+
+install_gitleaks() {
+	if [ -x "$BIN" ]; then
+		return 0
+	fi
+
+	command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+		fail "neither sha256sum nor shasum found, cannot verify the download"
+
+	say "installing gitleaks ${GITLEAKS_VERSION} (${ASSET})"
+	mkdir -p "$BIN_DIR" || fail "cannot create $BIN_DIR"
+	# Staged next to the target so the final mv is an atomic rename: an
+	# interrupted download never leaves a half-written binary behind.
+	TMP_DIR=$(mktemp -d "$BIN_DIR/.tmp.XXXXXX") || fail "cannot create a temp dir in $BIN_DIR"
+
+	fetch "$RELEASE_URL/$ASSET" "$TMP_DIR/$ASSET" ||
+		fail "download failed: $RELEASE_URL/$ASSET"
+	fetch "$RELEASE_URL/gitleaks_${GITLEAKS_VERSION}_checksums.txt" "$TMP_DIR/checksums.txt" ||
+		fail "download failed: $RELEASE_URL/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+
+	expected=$(awk -v f="$ASSET" '$2 == f { print $1 }' "$TMP_DIR/checksums.txt")
+	actual=$(file_sha256 "$TMP_DIR/$ASSET") || fail "cannot compute sha256 of $ASSET"
+	if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+		fail "sha256 mismatch for $ASSET (expected '${expected}', got '${actual}')"
+	fi
+
+	case $EXT in
+	zip) unzip -q -o "$TMP_DIR/$ASSET" "$BIN_NAME" -d "$TMP_DIR" ;;
+	*) tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR" "$BIN_NAME" ;;
+	esac || fail "cannot extract $BIN_NAME from $ASSET"
+
+	chmod +x "$TMP_DIR/$BIN_NAME" || fail "cannot make $BIN_NAME executable"
+	"$TMP_DIR/$BIN_NAME" version >/dev/null 2>&1 ||
+		fail "the downloaded gitleaks does not run on this system (${OS}/${ARCH})"
+	mv -f "$TMP_DIR/$BIN_NAME" "$BIN" || fail "cannot move gitleaks to $BIN"
+
+	rm -rf "$TMP_DIR"
+	TMP_DIR=
+	say "gitleaks installed: $BIN"
+}
+
+# Catches Telegram bot tokens the default rule misses: the default one needs
+# the word "telegram" next to the token (TELE_TOKEN=..., bot URLs slip by).
+embedded_config() {
+	cat <<'EOF'
+[extend]
+useDefault = true
+
+[[rules]]
+id = "telegram-bot-token-bare"
+description = "Telegram Bot API token without a 'telegram' keyword nearby"
+regex = '''(?:^|[^0-9A-Za-z_\-]|bot)([0-9]{5,16}:A[0-9A-Za-z_\-]{34})(?:[^0-9A-Za-z_\-]|$)'''
+secretGroup = 1
+EOF
+}
+
+is_enabled() {
+	enabled=$(git config --type=bool --get gitleaks.enable)
+	case $? in
+	0) [ "$enabled" = true ] ;;
+	1) return 1 ;;
+	*) fail "invalid value of git config gitleaks.enable (expected true or false)" ;;
+	esac
+}
+
+scan() {
+	top=$(git rev-parse --show-toplevel) || fail "not inside a git work tree"
+
+	# gitleaks reports "no leaks" when `git diff` fails, so check it first.
+	git -C "$top" diff -U0 --no-ext-diff --staged . >/dev/null ||
+		fail "cannot read the staged changes (git diff failed)"
+
+	# gitleaks cannot parse a coloured diff and then finds nothing, so force
+	# colour off. GIT_CONFIG_PARAMETERS carries `git -c` options and outranks
+	# every other config source, including `git -c color.diff=always commit`.
+	# The single quotes are part of the value: git parses them.
+	# shellcheck disable=SC2089
+	GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'color.diff=false'"
+	# shellcheck disable=SC2090
+	export GIT_CONFIG_PARAMETERS
+
+	# A project's own gitleaks config always wins over the embedded one.
+	if [ -z "${GITLEAKS_CONFIG:-}" ] && [ -z "${GITLEAKS_CONFIG_TOML:-}" ] &&
+		[ ! -f "$top/.gitleaks.toml" ]; then
+		GITLEAKS_CONFIG_TOML=$(embedded_config)
+		export GITLEAKS_CONFIG_TOML
+	fi
+
+	"$BIN" git --pre-commit --staged --redact -v --no-banner --no-color \
+		--exit-code "$LEAKS_EXIT_CODE" "$top"
+	rc=$?
+
+	case $rc in
+	0) return 0 ;;
+	"$LEAKS_EXIT_CODE")
+		say "secrets found in the staged changes, commit rejected."
+		say "  remove the secret and stage the file again, or unstage it:  git reset -- <file>"
+		say "  false positive: add a 'gitleaks:allow' comment to the line, or the"
+		say "                  finding's fingerprint to .gitleaksignore"
+		say "  bypass (not recommended):  git commit --no-verify"
+		exit 1
+		;;
+	*) fail "gitleaks failed (exit code $rc)" ;;
+	esac
+}
+
+main() {
+	case "${1:-}" in
+	'')
+		if ! is_enabled; then
+			say "secret scan disabled, enable it with: git config gitleaks.enable true"
+			exit 0
+		fi
+		detect_platform
+		install_gitleaks
+		scan
+		;;
+	--install-gitleaks)
+		MODE=install
+		detect_platform
+		install_gitleaks
+		printf '%s\n' "$BIN"
+		;;
+	*)
+		say "usage: pre-commit [--install-gitleaks]"
+		exit 2
+		;;
+	esac
+}
+
+main "$@"
